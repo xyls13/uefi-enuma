@@ -96,63 +96,63 @@ EnumaPrepareAppsSmmu (
   if (!Ready || (Bank >= Banks)) {
     return;
   }
-  // XNU's configureUfsSmmu writes S2CR/SMR and checks readback. On enuma the
-  // hypervisor (same SMMU geometry as instantnoodle: SCR0 0x2a0406, IDR0
-  // 0x4c017e57, IDR1 0x6000004a) filters SMR writes by the (ID, mask) value:
-  // ungranted values read back 0 on EVERY free slot, not just one slot.
-  // Probe a matrix of masks on free and already-owned SMR groups; keep the
-  // first granted mapping that matches UFS stream 0x60 so XNU sees p.reuse
-  // and skips its own SMR write.
+  // SM8250 UFS uses apps_smmu stream 0xE0 (kona.dtsi: iommus = <&apps_smmu 0xE0 0x0>,
+  // qcom,iommu-dma = "bypass"), NOT 0x60 (copied from SM8550 sheng). ABL leaves
+  // two 0xE0 SMRs pointing at different context banks; consolidate to one valid
+  // 0xE0 mapping on our VA64 bypass bank so XNU's planner sees p.reuse=true and
+  // skips its own SMR/S2CR writes entirely.
   {
-    STATIC CONST UINT32  Candidates[] = {
-      0x80000060U, 0x80010060U, 0x80020060U, 0x80030060U,
-      0x80040060U, 0x80080060U, 0x800C0060U, 0x80100060U,
-      0x80200060U, 0x80400060U, 0x80800060U, 0x81000060U,
-      0x82000060U, 0x84000060U, 0x84000860U, 0x84020860U,
-      0x84000800U, 0x84000840U, 0x80000000U, 0x80000020U
-    };
-    STATIC CONST UINTN   Slots[] = { 7, 73, 5, 86, 74, 1 };
-    UINTN                SlotIdx, CandIdx;
-    BOOLEAN              Found = FALSE;
-
-    for (SlotIdx = 0; (SlotIdx < (sizeof (Slots) / sizeof (Slots[0]))) && !Found; ++SlotIdx) {
-      UINT32  OrigSmr, OrigS2cr;
-      Index = Slots[SlotIdx];
-      if (Index >= Count) {
-        continue;
-      }
-      OrigSmr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
-      OrigS2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
-      DEBUG ((DEBUG_ERROR, "ENUMASMMU probe-slot=%u orig smr=%08x s2cr=%08x\n",
-              (UINT32)Index, OrigSmr, OrigS2cr));
-      for (CandIdx = 0; CandIdx < (sizeof (Candidates) / sizeof (Candidates[0])); ++CandIdx) {
-        UINT32   Want = Candidates[CandIdx];
-        UINT32   RSmr, RS2cr;
-        UINT32   Mask = (Want >> 16) & 0x7FFFU;
-        UINT32   Id   = Want & 0xFFFFU;
-        BOOLEAN  Matches60 = ((Id ^ 0x60U) & ~Mask) == 0;
-
-        MmioWrite32 (Smmu + 0xC00 + 4 * Index, Bank);
-        MmioWrite32 (Smmu + 0x800 + 4 * Index, Want);
-        RSmr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
-        RS2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
-        DEBUG ((DEBUG_ERROR, "ENUMASMMU probe slot=%u want=%08x got=%08x s2cr=%08x m60=%u\n",
-                (UINT32)Index, Want, RSmr, RS2cr, (UINT32)Matches60));
-        if ((RSmr == Want) && Matches60 && (RS2cr == Bank)) {
-          DEBUG ((DEBUG_ERROR, "ENUMASMMU GRANTED slot=%u smr=%08x s2cr=%08x\n",
-                  (UINT32)Index, RSmr, RS2cr));
-          Found = TRUE;
-          break;
+    UINTN  KeepSlot = 0xFFFFFFFFULL;
+    for (Index = 0; Index < Count; ++Index) {
+      if (MmioRead32 (Smmu + 0x800 + 4 * Index) == 0x800000E0U) {
+        if (KeepSlot == 0xFFFFFFFFULL) {
+          KeepSlot = Index;
+        } else {
+          MmioWrite32 (Smmu + 0x800 + 4 * Index, 0);
+          MmioWrite32 (Smmu + 0xC00 + 4 * Index, 0);
+          DEBUG ((DEBUG_ERROR, "ENUMASMMU ufs-e0 cleared duplicate slot=%u\n", (UINT32)Index));
         }
-        MmioWrite32 (Smmu + 0x800 + 4 * Index, OrigSmr);
-        MmioWrite32 (Smmu + 0xC00 + 4 * Index, OrigS2cr);
-      }
-      if (!Found) {
-        MmioWrite32 (Smmu + 0x800 + 4 * Index, OrigSmr);
-        MmioWrite32 (Smmu + 0xC00 + 4 * Index, OrigS2cr);
       }
     }
-    DEBUG ((DEBUG_ERROR, "ENUMASMMU probe-found=%u\n", (UINT32)Found));
+    if (KeepSlot != 0xFFFFFFFFULL) {
+      UINT32  OrigS2cr = MmioRead32 (Smmu + 0xC00 + 4 * KeepSlot);
+      MmioWrite32 (Smmu + 0xC00 + 4 * KeepSlot, Bank);
+      if ((MmioRead32 (Smmu + 0x800 + 4 * KeepSlot) == 0x800000E0U) &&
+          (MmioRead32 (Smmu + 0xC00 + 4 * KeepSlot) == Bank)) {
+        DEBUG ((DEBUG_ERROR, "ENUMASMMU ufs-e0 OK slot=%u s2cr=%u->%u\n",
+                (UINT32)KeepSlot, OrigS2cr, (UINT32)Bank));
+      } else {
+        // Fall back to converting the original context bank into a VA64 bypass.
+        UINT32  FallbackBank = OrigS2cr & 0xFFU;
+        UINTN   Cb = Smmu + (Pages + FallbackBank) * 0x1000;
+        MmioWrite32 (Smmu + 0xC00 + 4 * KeepSlot, OrigS2cr);
+        MmioWrite32 (Cb, 0);
+        MmioWrite32 (Smmu + 0x1800 + 4 * FallbackBank, 1);
+        MmioWrite32 (Smmu + 0x1000 + 4 * FallbackBank, 0x10000);
+        DEBUG ((DEBUG_ERROR, "ENUMASMMU ufs-e0 fallback bank=%u cbar=%08x cba2r=%08x sctlr=%08x\n",
+                FallbackBank,
+                MmioRead32 (Smmu + 0x1000 + 4 * FallbackBank),
+                MmioRead32 (Smmu + 0x1800 + 4 * FallbackBank),
+                MmioRead32 (Cb)));
+      }
+    } else {
+      // No ABL 0xE0 SMR: publish one on a free slot if the hypervisor grants 0xE0.
+      for (Index = 0; Index < Count; ++Index) {
+        UINT32  Smr = MmioRead32 (Smmu + 0x800 + 4 * Index);
+        if ((Smr & 0x80000000U) != 0) {
+          continue;
+        }
+        MmioWrite32 (Smmu + 0xC00 + 4 * Index, Bank);
+        MmioWrite32 (Smmu + 0x800 + 4 * Index, 0x800000E0U);
+        if ((MmioRead32 (Smmu + 0x800 + 4 * Index) == 0x800000E0U) &&
+            (MmioRead32 (Smmu + 0xC00 + 4 * Index) == Bank)) {
+          DEBUG ((DEBUG_ERROR, "ENUMASMMU ufs-e0 published slot=%u\n", (UINT32)Index));
+          break;
+        }
+        MmioWrite32 (Smmu + 0x800 + 4 * Index, 0);
+        MmioWrite32 (Smmu + 0xC00 + 4 * Index, 0);
+      }
+    }
   }
 }
 
