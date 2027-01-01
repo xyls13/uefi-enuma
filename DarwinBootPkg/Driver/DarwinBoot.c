@@ -96,26 +96,63 @@ EnumaPrepareAppsSmmu (
   if (!Ready || (Bank >= Banks)) {
     return;
   }
-  // XNU's configureUfsSmmu writes S2CR/SMR itself and checks readback; on enuma
-  // the free SMR slots it chooses in the 7..73 gap are clock-gated and ignore
-  // writes ("SMMU stream mapping readback"). Publish a valid stream 0x60 -> bank
-  // mapping here so XNU sees p.reuse=true and skips the SMR write entirely.
-  for (Index = 0; Index < Count; ++Index) {
-    UINT32  Smr = MmioRead32 (Smmu + 0x800 + 4 * Index);
-    if ((Smr & 0x80000000U) != 0) {
-      continue;
-    }
-    MmioWrite32 (Smmu + 0xC00 + 4 * Index, Bank);
-    MmioWrite32 (Smmu + 0x800 + 4 * Index, 0x80000060U);
-    {
-      UINT32  RSmr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
-      UINT32  RS2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
-      DEBUG ((DEBUG_ERROR, "ENUMASMMU smr-prep slot=%u smr=%08x s2cr=%08x ok=%u\n",
-              (UINT32)Index, RSmr, RS2cr, (UINT32)((RSmr == 0x80000060U) && (RS2cr == Bank))));
-      if ((RSmr == 0x80000060U) && (RS2cr == Bank)) {
-        break;
+  // XNU's configureUfsSmmu writes S2CR/SMR and checks readback. On enuma the
+  // hypervisor (same SMMU geometry as instantnoodle: SCR0 0x2a0406, IDR0
+  // 0x4c017e57, IDR1 0x6000004a) filters SMR writes by the (ID, mask) value:
+  // ungranted values read back 0 on EVERY free slot, not just one slot.
+  // Probe a matrix of masks on free and already-owned SMR groups; keep the
+  // first granted mapping that matches UFS stream 0x60 so XNU sees p.reuse
+  // and skips its own SMR write.
+  {
+    STATIC CONST UINT32  Candidates[] = {
+      0x80000060U, 0x80010060U, 0x80020060U, 0x80030060U,
+      0x80040060U, 0x80080060U, 0x800C0060U, 0x80100060U,
+      0x80200060U, 0x80400060U, 0x80800060U, 0x81000060U,
+      0x82000060U, 0x84000060U, 0x84000860U, 0x84020860U,
+      0x84000800U, 0x84000840U, 0x80000000U, 0x80000020U
+    };
+    STATIC CONST UINTN   Slots[] = { 7, 73, 5, 86, 74, 1 };
+    UINTN                SlotIdx, CandIdx;
+    BOOLEAN              Found = FALSE;
+
+    for (SlotIdx = 0; (SlotIdx < (sizeof (Slots) / sizeof (Slots[0]))) && !Found; ++SlotIdx) {
+      UINT32  OrigSmr, OrigS2cr;
+      Index = Slots[SlotIdx];
+      if (Index >= Count) {
+        continue;
+      }
+      OrigSmr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
+      OrigS2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
+      DEBUG ((DEBUG_ERROR, "ENUMASMMU probe-slot=%u orig smr=%08x s2cr=%08x\n",
+              (UINT32)Index, OrigSmr, OrigS2cr));
+      for (CandIdx = 0; CandIdx < (sizeof (Candidates) / sizeof (Candidates[0])); ++CandIdx) {
+        UINT32   Want = Candidates[CandIdx];
+        UINT32   RSmr, RS2cr;
+        UINT32   Mask = (Want >> 16) & 0x7FFFU;
+        UINT32   Id   = Want & 0xFFFFU;
+        BOOLEAN  Matches60 = ((Id ^ 0x60U) & ~Mask) == 0;
+
+        MmioWrite32 (Smmu + 0xC00 + 4 * Index, Bank);
+        MmioWrite32 (Smmu + 0x800 + 4 * Index, Want);
+        RSmr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
+        RS2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
+        DEBUG ((DEBUG_ERROR, "ENUMASMMU probe slot=%u want=%08x got=%08x s2cr=%08x m60=%u\n",
+                (UINT32)Index, Want, RSmr, RS2cr, (UINT32)Matches60));
+        if ((RSmr == Want) && Matches60 && (RS2cr == Bank)) {
+          DEBUG ((DEBUG_ERROR, "ENUMASMMU GRANTED slot=%u smr=%08x s2cr=%08x\n",
+                  (UINT32)Index, RSmr, RS2cr));
+          Found = TRUE;
+          break;
+        }
+        MmioWrite32 (Smmu + 0x800 + 4 * Index, OrigSmr);
+        MmioWrite32 (Smmu + 0xC00 + 4 * Index, OrigS2cr);
+      }
+      if (!Found) {
+        MmioWrite32 (Smmu + 0x800 + 4 * Index, OrigSmr);
+        MmioWrite32 (Smmu + 0xC00 + 4 * Index, OrigS2cr);
       }
     }
+    DEBUG ((DEBUG_ERROR, "ENUMASMMU probe-found=%u\n", (UINT32)Found));
   }
 }
 
