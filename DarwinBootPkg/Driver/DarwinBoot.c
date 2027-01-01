@@ -4,6 +4,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/IoLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/PrintLib.h>
@@ -30,6 +31,69 @@
 // below still bounds the kernel with everything placed after it.
 #define KERNEL_LIMIT SIZE_256MB
 #define MAX_SEGMENTS 64
+
+// Enuma: apps_smmu@15000000 is left by ABL with no VA64 bypass context bank, so
+// NativeUfs::hostBringUp rejects every top bank ("reserved context bank not bypass").
+// Late in DXE, after ABL/UFS are done and just before the kernel handoff, publish one
+// VA64 bypass bank and print the before/after registers for ramoops diagnosis.
+STATIC
+VOID
+EnumaPrepareAppsSmmu (
+  VOID
+  )
+{
+  UINTN    Smmu = 0x15000000ULL;
+  UINT32   Scr0, Idr0, Idr1, Gfsr;
+  UINTN    Count, Banks, Pages, Bank, Index, Attempt;
+  BOOLEAN  Ready = FALSE;
+
+  Scr0  = MmioRead32 (Smmu + 0x00);
+  Idr0  = MmioRead32 (Smmu + 0x20);
+  Idr1  = MmioRead32 (Smmu + 0x24);
+  Gfsr  = MmioRead32 (Smmu + 0x48);
+  Count = Idr0 & 0xFF;
+  Banks = Idr1 & 0xFF;
+  Pages = 1U << (((Idr1 >> 28) & 7) + 1);
+  DEBUG ((DEBUG_ERROR, "ENUMASMMU prep scr0=%08x idr0=%08x idr1=%08x gfsr=%08x nsmr=%u banks=%u pages=%u\n",
+          Scr0, Idr0, Idr1, Gfsr, (UINT32)Count, (UINT32)Banks, (UINT32)Pages));
+  if ((Banks < 2) || (Banks > 128) || (Pages > 128) ||
+      ((Pages + Banks) * 0x1000 > 0xD0000) || (Count > 128)) {
+    return;
+  }
+  for (Index = 0; Index < Count; ++Index) {
+    UINT32  Smr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
+    UINT32  S2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
+    if ((Smr & 0x80000000U) != 0) {
+      DEBUG ((DEBUG_ERROR, "ENUMASMMU smr[%u]=%08x s2cr=%08x\n", (UINT32)Index, Smr, S2cr));
+    }
+  }
+  for (Attempt = 0; Attempt < 8; ++Attempt) {
+    UINT32  Cbar, Cba2r, Sctlr;
+    Bank = Banks - 1 - Attempt;
+    Cbar  = MmioRead32 (Smmu + 0x1000 + 4 * Bank);
+    Cba2r = MmioRead32 (Smmu + 0x1800 + 4 * Bank);
+    Sctlr = MmioRead32 (Smmu + (Pages + Bank) * 0x1000);
+    DEBUG ((DEBUG_ERROR, "ENUMASMMU before bank=%u cbar=%08x cba2r=%08x sctlr=%08x\n",
+            (UINT32)Bank, Cbar, Cba2r, Sctlr));
+    if ((Cbar == 0x10000) && ((Cba2r & ~1U) == 0) && (Sctlr == 0)) {
+      Ready = TRUE;
+      break;
+    }
+    MmioWrite32 (Smmu + (Pages + Bank) * 0x1000, 0);
+    MmioWrite32 (Smmu + 0x1800 + 4 * Bank, 1);
+    MmioWrite32 (Smmu + 0x1000 + 4 * Bank, 0x10000);
+    Cbar  = MmioRead32 (Smmu + 0x1000 + 4 * Bank);
+    Cba2r = MmioRead32 (Smmu + 0x1800 + 4 * Bank);
+    Sctlr = MmioRead32 (Smmu + (Pages + Bank) * 0x1000);
+    DEBUG ((DEBUG_ERROR, "ENUMASMMU after  bank=%u cbar=%08x cba2r=%08x sctlr=%08x\n",
+            (UINT32)Bank, Cbar, Cba2r, Sctlr));
+    if ((Cbar == 0x10000) && ((Cba2r & ~1U) == 0) && (Sctlr == 0)) {
+      Ready = TRUE;
+      break;
+    }
+  }
+  DEBUG ((DEBUG_ERROR, "ENUMASMMU ready=%u\n", (UINT32)Ready));
+}
 
 typedef struct {
   UINT64  Address;
@@ -1405,6 +1469,7 @@ Boot (
             TGran16, (TGran16 != 0) ? "supported" : "NOT supported"));
   }
   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
+  EnumaPrepareAppsSmmu ();
   DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green square in the bottom-right\ncorner marks the loader handoff before the kernel branch.\n"));
   for (Attempt = 0; Attempt < 3; Attempt++) {
     MapSize = Capacity;
