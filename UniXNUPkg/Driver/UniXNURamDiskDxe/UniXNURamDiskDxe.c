@@ -248,6 +248,14 @@ PublishInitrd (
       return;
     }
   }
+  // Local enuma RAM-observation fallback: ABL sets /chosen initrd to a 5-byte
+  // placeholder while loading the boot.img ramdisk (our ENUMAESP FAT32 payload)
+  // at 0x11000000.  Use it when the handover initrd is only a placeholder.
+  if ((End <= Start) || ((End - Start) < 512)) {
+    Start = 0x11000000ULL;
+    End = Start + 167772160ULL;
+    DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: fallback to ABL boot.img ramdisk 0x%lx-0x%lx\n", Start, End));
+  }
   if (End <= Start) {
     DEBUG ((DEBUG_ERROR, "UNIXNURAMDISK: empty initrd 0x%lx-0x%lx\n", Start, End));
     return;
