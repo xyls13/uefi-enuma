@@ -25,6 +25,7 @@
   BaseLib
   BaseMemoryLib
   DebugLib
+  IoLib
   MemoryAllocationLib
   PrintLib
   UefiBootServicesTableLib
