@@ -1,0 +1,26 @@
+name: Build enuma UEFI FD (vendor drop)
+on:
+  workflow_dispatch:
+  push:
+    branches: ["enuma-vendor"]
+env:
+  CI_BUILD: true
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Setup build environment
+        run: bash ./setup_env.sh -p apt
+      - name: Build enuma UEFI FD
+        run: python3 ./build_uefi.py -d enuma -r DEBUG -c
+      - name: Upload enuma UEFI image
+        uses: actions/upload-artifact@v7
+        with:
+          name: enuma-uefi-fd
+          path: |
+            ./Mu-enuma*
+            ./Build/enuma/**/*.fd
+          if-no-files-found: warn
