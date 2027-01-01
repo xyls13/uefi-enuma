@@ -93,6 +93,30 @@ EnumaPrepareAppsSmmu (
     }
   }
   DEBUG ((DEBUG_ERROR, "ENUMASMMU ready=%u\n", (UINT32)Ready));
+  if (!Ready || (Bank >= Banks)) {
+    return;
+  }
+  // XNU's configureUfsSmmu writes S2CR/SMR itself and checks readback; on enuma
+  // the free SMR slots it chooses in the 7..73 gap are clock-gated and ignore
+  // writes ("SMMU stream mapping readback"). Publish a valid stream 0x60 -> bank
+  // mapping here so XNU sees p.reuse=true and skips the SMR write entirely.
+  for (Index = 0; Index < Count; ++Index) {
+    UINT32  Smr = MmioRead32 (Smmu + 0x800 + 4 * Index);
+    if ((Smr & 0x80000000U) != 0) {
+      continue;
+    }
+    MmioWrite32 (Smmu + 0xC00 + 4 * Index, Bank);
+    MmioWrite32 (Smmu + 0x800 + 4 * Index, 0x80000060U);
+    {
+      UINT32  RSmr  = MmioRead32 (Smmu + 0x800 + 4 * Index);
+      UINT32  RS2cr = MmioRead32 (Smmu + 0xC00 + 4 * Index);
+      DEBUG ((DEBUG_ERROR, "ENUMASMMU smr-prep slot=%u smr=%08x s2cr=%08x ok=%u\n",
+              (UINT32)Index, RSmr, RS2cr, (UINT32)((RSmr == 0x80000060U) && (RS2cr == Bank))));
+      if ((RSmr == 0x80000060U) && (RS2cr == Bank)) {
+        break;
+      }
+    }
+  }
 }
 
 typedef struct {
